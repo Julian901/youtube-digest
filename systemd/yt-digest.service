@@ -1,0 +1,11 @@
+[Unit]
+Description=YouTube-дайджест (RSS -> Whisper -> Qwen -> Telegram)
+
+[Service]
+Type=simple
+WorkingDirectory=@DIR@
+ExecStart="@DIR@/run.sh"
+KillMode=control-group
+TimeoutStopSec=30
+Environment=DISPLAY=:0
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%U/bus

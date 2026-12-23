@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+.env
+TXT.txt
+state.json
+status.json
+last_run.json
+transcripts/
+reports/
+prompts/
+*.log
+CLAUDE.md
+docs/_work/

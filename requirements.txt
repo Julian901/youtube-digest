@@ -1,0 +1,7 @@
+yt-dlp[default,curl-cffi]
+youtube-transcript-api
+requests
+faster-whisper
+nvidia-cublas-cu12
+nvidia-cudnn-cu12
+av>=14,<17
