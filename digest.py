@@ -55,12 +55,16 @@ def load_env():
                 k, v = l.split("=", 1); env.setdefault(k.strip(), v.strip().strip('"\''))
     return env
 
+def write_json(path, data):
+    """Запись через временный файл: кнопка «Завершить» может прервать процесс посреди записи, а битый state.json ломает все следующие запуски."""
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False))
+    tmp.replace(path)
+
 # ---------- статус для иконки в трее ----------
 STATUS = HERE / "status.json"
 def set_status(phase, texts, analysed, total):
-    tmp = STATUS.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"pid": os.getpid(), "phase": phase, "texts": texts, "analysed": analysed, "total": total}, ensure_ascii=False))
-    tmp.replace(STATUS)
+    write_json(STATUS, {"pid": os.getpid(), "phase": phase, "texts": texts, "analysed": analysed, "total": total})
 
 def start_tray():
     if subprocess.run(["pgrep", "-f", str(HERE / "tray.py")], capture_output=True).returncode == 0: return
@@ -71,10 +75,14 @@ def start_tray():
 
 # ---------- RSS ----------
 def fetch_feed(ch):
-    try:
-        root = ET.fromstring(get(f"https://www.youtube.com/feeds/videos.xml?channel_id={ch['id']}"))
-    except Exception as e:
-        print(f"  RSS fail {ch['handle']}: {e}", file=sys.stderr); return None
+    for attempt in range(3):   # RSS YouTube иногда отдаёт разовые 404/500
+        try:
+            root = ET.fromstring(get(f"https://www.youtube.com/feeds/videos.xml?channel_id={ch['id']}")); break
+        except Exception as e:
+            err = e
+            if attempt < 2: time.sleep(3 * (attempt + 1))
+    else:
+        print(f"  RSS fail {ch['handle']}: {err}", file=sys.stderr); return None
     name = root.findtext("a:title", namespaces=NS)
     vids = []
     for e in root.findall("a:entry", NS):
@@ -155,11 +163,11 @@ def get_text(vid):
         except Exception as e:
             if type(e).__name__ in ("IpBlocked", "RequestBlocked"):
                 API_BLOCKED = True; print("  API субтитров заблокирован по IP -> yt-dlp + cookies Firefox", flush=True)
-            elif type(e).__name__ in ("TranscriptsDisabled", "NoTranscriptFound"): pass
-            else: raise
+            elif type(e).__name__ not in ("TranscriptsDisabled", "NoTranscriptFound"):
+                print(f"  API субтитров: {type(e).__name__} -> пробую yt-dlp", flush=True)
     if not YT_BLOCKED:
         try: return (*transcript_ytdlp(vid), "ytdlp")
-        except RuntimeError as e:
+        except Exception as e:   # нет субтитров, таймаут, битый json3: остаётся Whisper
             if "429" in str(e): YT_BLOCKED = True; print("  субтитры yt-dlp: 429 -> дальше только Whisper", flush=True)
     return (*transcript_whisper(vid), "whisper")
 
@@ -168,11 +176,20 @@ def llm_up():
     try: return json.loads(get(LLM + "/health", 3)).get("status") == "ok"
     except Exception: return False
 
+MIN_CTX = 60_000   # промпт с куском CHUNK рассчитан на контекст 64k
+def llm_ctx():
+    try: return json.loads(get(LLM + "/props", 5))["default_generation_settings"]["n_ctx"]
+    except Exception: return None   # старый сервер без /props: считаем, что контекста хватает
+
 class Server:
     """Использует уже работающий llama-server, иначе поднимает свой тем же профилем qwen4 и гасит в конце."""
     proc = lock = None
     def __enter__(self):
-        if llm_up(): return self
+        for _ in range(40):   # на том же порту может висеть облегчённый Qwen от prompt_gate (16k): он сам гаснет через 10 минут простоя
+            if not llm_up(): break
+            if (llm_ctx() or MIN_CTX) >= MIN_CTX: return self
+            st = json.loads(STATUS.read_text()); set_status("Жду: запущен Qwen с малым контекстом", st["texts"], st["analysed"], st["total"]); time.sleep(30)
+        else: sys.exit(f"Порт {LLM} занят моделью с контекстом меньше {MIN_CTX}: останови её и запусти снова.")
         sys.path.insert(0, str(LOCAL_AI)); import launch
         self.lock = open(LOCAL_AI / "agent.lock", "a+")
         for _ in range(240):   # другой локальный агент (например окно Glimmer) держит модель: ждём до 2 часов, а не падаем
@@ -383,11 +400,27 @@ def send(token, chat_id, blocks):
         cur += ("\n\n" if cur else "") + b
     if cur: out.append(cur)
     for m in out:
-        data = json.dumps({"chat_id": chat_id, "text": m[:4096], "parse_mode": "HTML", "disable_web_page_preview": True}).encode()
-        req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data, {"Content-Type": "application/json"})
-        try: urllib.request.urlopen(req, timeout=30)
-        except urllib.error.HTTPError as e: sys.exit(f"Telegram отказал: {e.read().decode()[:300]}")
-        time.sleep(1)
+        body = {"chat_id": chat_id, "text": m, "parse_mode": "HTML", "disable_web_page_preview": True}
+        if len(m) > 4096: body["text"] = plain(m)[:4096]; del body["parse_mode"]   # обрезка по живому рвёт теги, и Telegram отвечает 400
+        send_one(token, body); time.sleep(1)
+
+def plain(m): return html.unescape(re.sub(r"</?(?:b|i|a)\b[^>]*>", "", m))
+
+def send_one(token, body):
+    """Повторяет при 429, 5xx и обрыве сети: иначе run.sh перезапустит прогон и уже отправленные части придут второй раз."""
+    for attempt in range(6):
+        req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", json.dumps(body).encode(), {"Content-Type": "application/json"})
+        try: urllib.request.urlopen(req, timeout=30); return
+        except urllib.error.HTTPError as e:
+            txt = e.read().decode(errors="replace")
+            if e.code == 400 and "parse entities" in txt and "parse_mode" in body:
+                body = {**body, "text": plain(body["text"])}; del body["parse_mode"]; continue
+            if e.code != 429 and e.code < 500: sys.exit(f"Telegram отказал: {txt[:300]}")
+            try: wait = json.loads(txt)["parameters"]["retry_after"]
+            except Exception: wait = 5 * (attempt + 1)
+        except OSError: wait = 5 * (attempt + 1)
+        time.sleep(wait + 1)
+    sys.exit("Telegram недоступен после 6 попыток, отчёт сохранён в файл.")
 
 def main():
     ap = argparse.ArgumentParser()
@@ -404,6 +437,8 @@ def main():
             f = feeds[c["handle"]]
             print(f"{c['handle']:22} {max(v['published'] for v in f):%Y-%m-%d}  {len([v for v in f if (now-v['published']).days<=7])} за 7д" if f else f"{c['handle']:22} НЕТ RSS")
         return
+    dead = [c["handle"] for c in channels if feeds[c["handle"]] is None]
+    if len(dead) == len(channels): sys.exit("RSS не отдал ни одного канала (нет сети или YouTube недоступен): период не закрываю.")
     last_f = HERE / "last_run.json"
     if a.days is None:
         try: a.days = (now - dt.datetime.fromisoformat(json.loads(last_f.read_text())["at"])).total_seconds() / 86400
@@ -413,12 +448,13 @@ def main():
     vids.sort(key=lambda v: v["published"])
     if a.limit: vids = vids[-a.limit:]
     print(f"Видео за {a.days} дн.: {len(vids)}")
-    import signal; signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))   # кнопка «Завершить» в трее
+    if not vids and not dead: print("Новых роликов нет."); return
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))   # кнопка «Завершить» в трее
     total = len(vids); set_status("Старт", 0, 0, total); start_tray()
     cache_f = HERE / "state.json"
     cache = json.loads(cache_f.read_text()) if cache_f.exists() else {}
     tdir = HERE / "transcripts"; tdir.mkdir(exist_ok=True)
-    def save(): cache_f.write_text(json.dumps(cache, ensure_ascii=False))
+    def save(): write_json(cache_f, cache)
     todo = [v for v in vids if not cache.get(v["id"], {}).get("result") and not cache.get(v["id"], {}).get("skip")]
     print(f"К обработке: {len(todo)}")
     # Фаза 1: тексты роликов (Whisper занимает GPU, поэтому Qwen позже)
@@ -432,7 +468,7 @@ def main():
         try: text, lang, src = get_text(v["id"])
         except Exception as e:
             print(f"[{i}/{len(todo)}] БЕЗ ТЕКСТА: {v['title'][:50]} ({type(e).__name__}: {str(e)[:120]})", flush=True); continue
-        f.write_text(json.dumps({"text": text, "lang": lang, "src": src}, ensure_ascii=False))
+        write_json(f, {"text": text, "lang": lang, "src": src})
         print(f"[{i}/{len(todo)}] текст {src} {len(text.split())} слов {int(time.time()-t0)}с: {v['title'][:50]}", flush=True)
     if _whisper is not None:      # Whisper держит гигабайты RAM даже после release: перезапуск процесса освобождает всё до старта Qwen (иначе OOM)
         print("Whisper отработал, перезапуск процесса для освобождения памяти", flush=True)
@@ -462,17 +498,19 @@ def main():
         trends = find_trends(items)
         tv = {v["id"] for t in trends for v, _ in t["videos"]}
         points = group_points([(v, r) for v, r in items if r["relevance"] >= a.threshold and v["id"] not in tv])
-    blocked = False
     set_status("Готово", total, finished(), total)
     title = f"YouTube-дайджест {now.astimezone():%d.%m.%Y}" + (f" (за {round(a.days)} дн.)" if a.days >= 1.5 else "")
     print("Тренды:", [(t["title"], len(t["videos"])) for t in trends] or "нет")
     blocks, md = build(items, skipped, title, a.threshold, trends, points, failed)
+    if dead:
+        blocks[0] += f"\n⚠️ RSS не ответил: {esc(', '.join(dead))}"; md += "\n⚠️ RSS не ответил, ролики этих каналов не учтены: " + ", ".join(dead) + "\n"
     out = HERE / "reports" / f"{now.astimezone():%Y-%m-%d_%H%M}_{round(a.days)}d.md"
-    out.write_text(md); print("Файл:", out)
+    out.parent.mkdir(exist_ok=True); out.write_text(md); print("Файл:", out)
     env = load_env()
-    token = env.get("TELEGRAM_BOT_TOKEN") or (HERE / "TXT.txt").read_text().strip()
     if a.no_send: return
-    if blocked: sys.exit('Прогон неполный из-за блокировки YouTube: в Telegram не отправляю.')
+    txt = HERE / "TXT.txt"
+    token = env.get("TELEGRAM_BOT_TOKEN") or (txt.read_text().strip() if txt.exists() else "")
+    if not token: sys.exit("Нет TELEGRAM_BOT_TOKEN в .env — в Telegram не отправлено, отчёт сохранён в файл.")
     if not env.get("TELEGRAM_CHAT_ID"): sys.exit("Нет TELEGRAM_CHAT_ID в .env — в Telegram не отправлено, отчёт сохранён в файл.")
     send(token, env["TELEGRAM_CHAT_ID"], blocks); print("Отправлено в Telegram")
     last_f.write_text(json.dumps({"at": now.isoformat()}))   # следующий запуск возьмёт период от этого момента
